@@ -1,1 +1,21 @@
-.
+# WinMenuMaid
+
+## About
+Declutter your Windows context menus, safely. 
+WinMenuMaid finds unwanted right-click entries and lets you disable them without deleting anything.
+
+
+## Functions
+- Search for context menu entries
+- Enable or disable context menu entries
+- Detect broken entries
+- Check binary checksum using VirusTotal
+- Lookup entries in regedit
+
+
+## UI
+### Shortcuts
+ALT 	+ 	F4				to exit WMM
+CTRL 	+ 	CLICK 			to select multiple records 
+CTRL 	+ 	R				to reload the data
+CTRL 	+	F4				to focus global search

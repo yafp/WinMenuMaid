@@ -1,0 +1,24 @@
+name: PowerShell tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run test suite
+        shell: ${{ matrix.shell }}
+        run: .\tests\Test-WinMenuMaid.ps1
+      - name: Run UI lifecycle tests
+        shell: ${{ matrix.shell }}
+        run: .\tests\Test-WinMenuMaid.UI.ps1
