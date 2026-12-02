@@ -15,7 +15,7 @@ WinMenuMaid finds unwanted right-click entries and lets you disable them without
 
 ## UI
 ### Shortcuts
-ALT 	+ 	F4				to exit WMM
-CTRL 	+ 	CLICK 			to select multiple records 
-CTRL 	+ 	R				to reload the data
-CTRL 	+	F4				to focus global search
+- ALT 	+ 	F4				to exit WMM
+- CTRL 	+ 	CLICK 		to select multiple records 
+- CTRL 	+ 	R				  to reload the data
+- CTRL 	+	  F4				to focus global search
