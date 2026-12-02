@@ -4,6 +4,7 @@
 Declutter your Windows context menus, safely. 
 WinMenuMaid finds unwanted right-click entries and lets you disable them without deleting anything.
 
+![WinMenuMaid Screenshot](https://raw.githubusercontent.com/yafp/WinMenuMaid/refs/heads/main/.github/screenshots/WinMenuMaid.png)
 
 ## Functions
 - Search for context menu entries
