@@ -13,6 +13,17 @@ WinMenuMaid finds unwanted right-click entries and lets you disable them without
 - Check binary checksum using VirusTotal
 - Lookup entries in regedit
 
+## Columns
+- Name
+- Location
+- Type
+- Publisher
+- File path
+- Command
+- CLSID
+- Registry keys
+- Scope
+- Access
 
 ## UI
 ### Shortcuts
