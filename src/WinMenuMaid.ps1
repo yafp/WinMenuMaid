@@ -2,9 +2,36 @@ param([string]$ElevatedRequest)
 
 Set-StrictMode -Version 2
 $script:WinMenuMaidScriptPath = $PSCommandPath
-$script:AppVersion = '0.1.0'
+$script:AppVersion = '0.1.1'
 $script:ProjectUrl = 'https://github.com/yafp/WinMenuMaid'
 $script:LicenseUrl = 'https://github.com/yafp/WinMenuMaid/blob/main/LICENSE'
+
+# Identifies the application in the event data when using the shared source.
+function Format-AppEventMessage {
+    param([string]$Message)
+    return "Application: WinMenuMaid`r`nVersion: $script:AppVersion`r`n$Message"
+}
+
+# Writes an application event without requiring registration of a new source.
+function Write-AppEvent {
+    param([string]$Message, [System.Diagnostics.EventLogEntryType]$Type)
+    try {
+        [System.Diagnostics.EventLog]::WriteEntry('Application', (Format-AppEventMessage $Message), $Type, 1000)
+    } catch {
+        $warning = "WinMenuMaid could not write to the Application event log:`n$($_.Exception.Message)"
+        if ('System.Windows.Forms.MessageBox' -as [type]) {
+            [void][System.Windows.Forms.MessageBox]::Show($warning, 'WinMenuMaid')
+        } else {
+            Write-Warning $warning
+        }
+    }
+}
+
+# Reports an application error to the event log.
+function Write-AppError {
+    param([string]$Message)
+    Write-AppEvent $Message ([System.Diagnostics.EventLogEntryType]::Error)
+}
 
 # Opens the 64-bit registry hive for the requested root.
 function Get-RegistryRoot {
@@ -239,7 +266,7 @@ function Update-CompactColumnWidths {
     }
 }
 
-# Enables or disables a menu entry after validating its current registry state.
+# Enables or disables a menu entry after validating its registry state and logs the change.
 function Set-MenuEntryEnabled {
     param($Entry, [bool]$Enabled)
     $root = Get-RegistryRoot $Entry.Hive
@@ -276,6 +303,8 @@ function Set-MenuEntryEnabled {
             }
         } finally { $key.Dispose() }
     } finally { $root.Dispose() }
+    $action = if ($Enabled) { 'Enabled' } else { 'Disabled' }
+    Write-AppEvent "$action $($Entry.Hive)\$($Entry.Path) ($($Entry.Type))." ([System.Diagnostics.EventLogEntryType]::Information)
 }
 
 # Decodes and validates a request passed to an elevated process.
@@ -490,6 +519,31 @@ function Get-MenuRowSearchText {
     return $searchText
 }
 
+# Matches characters in order within one cell, with * and ? as wildcards.
+function Test-GlobalSearch {
+    param([string]$Text, [string]$Search)
+    if (-not $Search.Contains('*') -and -not $Search.Contains('?') -and -not $Search.Contains("`n") -and
+        $Text.IndexOf($Search, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    $characters = $Search.ToCharArray()
+    foreach ($field in $Text.Split([char]"`n")) {
+        $position = 0
+        $matched = $true
+        foreach ($character in $characters) {
+            if ($character -eq '*') { continue }
+            if ($character -eq '?') {
+                if ($position -ge $field.Length) { $matched = $false; break }
+                $position++
+            } else {
+                $position = $field.IndexOf([string]$character, $position, [StringComparison]::OrdinalIgnoreCase)
+                if ($position -lt 0) { $matched = $false; break }
+                $position++
+            }
+        }
+        if ($matched) { return $true }
+    }
+    return $false
+}
+
 # Creates one fully styled menu entry row without adding it to the grid.
 function New-MenuEntryGridRow {
     param($Grid, $Entry)
@@ -659,7 +713,7 @@ function Set-FooterText {
     }
 }
 
-# Filters rows synchronously or resumes a time-budgeted pass using the supplied progress state.
+# Filters rows in time-budgeted passes, using subsequence and wildcard global search.
 function Update-MenuFilter {
     param($Grid, [string]$Search, [hashtable]$ColumnFilters = @{}, [bool]$ShowUnidentified = $true, [bool]$BrokenOnly = $false, [hashtable]$ColumnSearches = @{}, [bool]$ShowMicrosoft = $true, [int]$DetectedCount = -1, [hashtable]$Progress = @{ Next = 0; Shown = 0 }, [int]$BudgetMilliseconds = 0)
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -672,7 +726,7 @@ function Update-MenuFilter {
         }
         if ($matches -and $BrokenOnly) { $matches = @($row.Tag.BrokenReasons).Count -gt 0 }
         if ($matches -and $Search.Length -gt 0) {
-            $matches = (Get-MenuRowSearchText $row).IndexOf($Search, [StringComparison]::OrdinalIgnoreCase) -ge 0
+            $matches = Test-GlobalSearch (Get-MenuRowSearchText $row) $Search
         }
         if ($matches) {
             foreach ($index in $ColumnFilters.Keys) {
@@ -726,13 +780,15 @@ function Update-ColumnMenuOrder {
     foreach ($item in $items) { [void]$Menu.DropDownItems.Add($item) }
 }
 
-# Highlights exact filters and returns their descriptions, including hidden columns.
+# Highlights exact filters in the active theme and describes them, including hidden columns.
 function Update-ColumnFilterIndicators {
-    param($Grid, [hashtable]$ColumnFilters)
+    param($Grid, [hashtable]$ColumnFilters, [string]$Theme = 'Default')
     $descriptions = @()
     foreach ($column in ($Grid.Columns | Sort-Object DisplayIndex)) {
         $active = $ColumnFilters.ContainsKey($column.Index)
-        $color = if ($active) { [System.Drawing.Color]::LightSkyBlue } else { [System.Drawing.SystemColors]::Control }
+        $color = if ($Theme -eq 'Dracula') {
+            if ($active) { [System.Drawing.Color]::FromArgb(98, 114, 164) } else { [System.Drawing.Color]::FromArgb(68, 71, 90) }
+        } elseif ($active) { [System.Drawing.Color]::LightSkyBlue } else { [System.Drawing.SystemColors]::Control }
         $column.HeaderCell.Style.BackColor = $color
         $column.HeaderCell.Style.SelectionBackColor = $color
         $hint = if ($column.Index -eq 0) {
@@ -867,7 +923,10 @@ function Show-AboutDialog {
     $link.Location = New-Object System.Drawing.Point(100, 75)
     $link.Add_LinkClicked({
         try { Start-Process -FilePath $script:ProjectUrl -ErrorAction Stop | Out-Null }
-        catch { [System.Windows.Forms.MessageBox]::Show("Could not open the project page:`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null }
+        catch {
+            Write-AppError "Could not open the project page: $($_.Exception.Message)"
+            [System.Windows.Forms.MessageBox]::Show("Could not open the project page:`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null
+        }
     })
     $licenseLink = New-Object System.Windows.Forms.LinkLabel
     $licenseLink.Text = 'License'
@@ -875,7 +934,10 @@ function Show-AboutDialog {
     $licenseLink.Location = New-Object System.Drawing.Point(100, 98)
     $licenseLink.Add_LinkClicked({
         try { Start-Process -FilePath $script:LicenseUrl -ErrorAction Stop | Out-Null }
-        catch { [System.Windows.Forms.MessageBox]::Show("Could not open the license page:`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null }
+        catch {
+            Write-AppError "Could not open the license page: $($_.Exception.Message)"
+            [System.Windows.Forms.MessageBox]::Show("Could not open the license page:`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null
+        }
     })
     $close = New-Object System.Windows.Forms.Button
     $close.Text = 'Close'
@@ -987,6 +1049,194 @@ function Save-LayoutPreferences {
     }
     $json = ConvertTo-Json -InputObject $Preferences -Depth 4
     [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# Loads validated theme and font settings, using defaults for a missing file.
+function Get-AppPreferences {
+    param([string]$Path)
+    try {
+        $content = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        return @{ Theme = 'Default'; Font = 'Default' }
+    }
+    $settings = ConvertFrom-Json -InputObject $content -ErrorAction Stop
+    if ($null -eq $settings -or $settings -isnot [pscustomobject] -or
+        $null -eq $settings.PSObject.Properties['Theme'] -or
+        $null -eq $settings.PSObject.Properties['Font'] -or
+        $settings.Theme -isnot [string] -or $settings.Font -isnot [string] -or
+        $settings.Theme -cnotin @('Default', 'Dracula') -or
+        $settings.Font -cnotin @('Default', 'Segoe UI', 'Consolas')) {
+        throw 'Invalid application settings.'
+    }
+    return @{ Theme = $settings.Theme; Font = $settings.Font }
+}
+
+# Saves theme and font separately from existing window and column preferences.
+function Save-AppPreferences {
+    param([string]$Path, [hashtable]$Preferences)
+    $directory = Split-Path -Parent $Path
+    if (-not [System.IO.Directory]::Exists($directory)) {
+        [void][System.IO.Directory]::CreateDirectory($directory)
+    }
+    $json = ConvertTo-Json -InputObject $Preferences
+    [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# Creates the selected font, defaulting to Consolas, and rejects silent substitution.
+function New-AppFont {
+    param([string]$Name, $DefaultFont)
+    $family = if ($Name -eq 'Default') { 'Consolas' } else { $Name }
+    $font = New-Object System.Drawing.Font($family, $DefaultFont.Size, $DefaultFont.Style, $DefaultFont.Unit)
+    if (-not [string]::Equals($font.FontFamily.Name, $family, [StringComparison]::OrdinalIgnoreCase)) {
+        $font.Dispose()
+        throw "The selected font is not available: $family."
+    }
+    return $font
+}
+
+# Lets the user choose a theme and font, returning settings only when confirmed.
+function Show-AppSettings {
+    param($Owner, [hashtable]$Preferences)
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Name = 'SettingsDialog'
+    $dialog.Text = 'Settings'
+    $dialog.Font = $Owner.Font
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.MinimizeBox = $false
+    $dialog.MaximizeBox = $false
+    $dialog.ClientSize = New-Object System.Drawing.Size(340, 140)
+    $themeLabel = New-Object System.Windows.Forms.Label
+    $themeLabel.Text = 'Theme:'
+    $themeLabel.Location = New-Object System.Drawing.Point(12, 18)
+    $themeLabel.AutoSize = $true
+    $theme = New-Object System.Windows.Forms.ComboBox
+    $theme.Name = 'Theme'
+    $theme.DropDownStyle = 'DropDownList'
+    $theme.Location = New-Object System.Drawing.Point(100, 14)
+    $theme.Width = 220
+    [void]$theme.Items.AddRange([object[]]@('Default', 'Dracula'))
+    $theme.SelectedItem = $Preferences.Theme
+    $fontLabel = New-Object System.Windows.Forms.Label
+    $fontLabel.Text = 'Font:'
+    $fontLabel.Location = New-Object System.Drawing.Point(12, 53)
+    $fontLabel.AutoSize = $true
+    $font = New-Object System.Windows.Forms.ComboBox
+    $font.Name = 'Font'
+    $font.DropDownStyle = 'DropDownList'
+    $font.Location = New-Object System.Drawing.Point(100, 49)
+    $font.Width = 220
+    [void]$font.Items.AddRange([object[]]@('Default', 'Segoe UI', 'Consolas'))
+    $font.SelectedItem = $Preferences.Font
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = 'OK'
+    $ok.Location = New-Object System.Drawing.Point(164, 95)
+    $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = 'Cancel'
+    $cancel.Location = New-Object System.Drawing.Point(245, 95)
+    $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dialog.AcceptButton = $ok
+    $dialog.CancelButton = $cancel
+    [void]$dialog.Controls.AddRange([System.Windows.Forms.Control[]]@($themeLabel, $theme, $fontLabel, $font, $ok, $cancel))
+    try {
+        if ($Preferences.Theme -eq 'Dracula') {
+            $dialogColors = @{}
+            Set-ThemeControls $dialog 'Dracula' $dialogColors
+        }
+        if ($dialog.ShowDialog($Owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+            return @{ Theme = [string]$theme.SelectedItem; Font = [string]$font.SelectedItem }
+        }
+    } finally { $dialog.Dispose() }
+}
+
+# Applies or restores control colors without changing layout or fonts.
+function Set-ThemeControls {
+    param($Control, [string]$Theme, [hashtable]$OriginalColors)
+    if ($Control -is [System.Windows.Forms.ToolStrip]) { return }
+    if (-not $OriginalColors.ContainsKey($Control)) {
+        $original = @{ Back = $Control.BackColor; Fore = $Control.ForeColor }
+        if ($Control -is [System.Windows.Forms.Button]) { $original.UseVisualStyle = $Control.UseVisualStyleBackColor }
+        $OriginalColors[$Control] = $original
+    }
+    if ($Theme -eq 'Dracula') {
+        $Control.BackColor = if ($Control -is [System.Windows.Forms.TextBoxBase] -or $Control -is [System.Windows.Forms.ComboBox]) {
+            [System.Drawing.Color]::FromArgb(68, 71, 90)
+        } else { [System.Drawing.Color]::FromArgb(40, 42, 54) }
+        $Control.ForeColor = [System.Drawing.Color]::FromArgb(248, 248, 242)
+        if ($Control -is [System.Windows.Forms.Button]) { $Control.UseVisualStyleBackColor = $false }
+    } else {
+        $Control.BackColor = $OriginalColors[$Control].Back
+        $Control.ForeColor = $OriginalColors[$Control].Fore
+        if ($Control -is [System.Windows.Forms.Button]) { $Control.UseVisualStyleBackColor = $OriginalColors[$Control].UseVisualStyle }
+    }
+    foreach ($child in $Control.Controls) { Set-ThemeControls $child $Theme $OriginalColors }
+}
+
+# Applies or restores menu and dropdown colors and renderer.
+function Set-ThemeMenu {
+    param($Strip, [string]$Theme, [hashtable]$OriginalColors, $Renderer)
+    if (-not $OriginalColors.ContainsKey($Strip)) {
+        $OriginalColors[$Strip] = @{ Back = $Strip.BackColor; Fore = $Strip.ForeColor; Renderer = $Strip.Renderer }
+    }
+    if ($Theme -eq 'Dracula') {
+        $Strip.BackColor = [System.Drawing.Color]::FromArgb(40, 42, 54)
+        $Strip.ForeColor = [System.Drawing.Color]::FromArgb(248, 248, 242)
+        $Strip.Renderer = $Renderer
+    } else {
+        $Strip.BackColor = $OriginalColors[$Strip].Back
+        $Strip.ForeColor = $OriginalColors[$Strip].Fore
+        $Strip.Renderer = $OriginalColors[$Strip].Renderer
+    }
+    foreach ($item in $Strip.Items) {
+        if (-not $OriginalColors.ContainsKey($item)) {
+            $OriginalColors[$item] = @{ Back = $item.BackColor; Fore = $item.ForeColor }
+        }
+        if ($Theme -eq 'Dracula') {
+            $item.BackColor = [System.Drawing.Color]::FromArgb(40, 42, 54)
+            $item.ForeColor = [System.Drawing.Color]::FromArgb(248, 248, 242)
+        } else {
+            $item.BackColor = $OriginalColors[$item].Back
+            $item.ForeColor = $OriginalColors[$item].Fore
+        }
+        if ($item -is [System.Windows.Forms.ToolStripMenuItem] -and $item.HasDropDownItems) {
+            Set-ThemeMenu $item.DropDown $Theme $OriginalColors $Renderer
+        }
+    }
+}
+
+# Applies the chosen theme to the window, grid, and menus while preserving default colors.
+function Set-WindowTheme {
+    param($Form, $Grid, $Menu, $FilterMenu, [string]$Theme, [hashtable]$ThemeState, [hashtable]$ColumnFilters)
+    if ($ThemeState.Controls.Count -eq 0) { Set-ThemeControls $Form 'Default' $ThemeState.Controls }
+    if (-not $ThemeState.Menus.ContainsKey($Menu)) {
+        Set-ThemeMenu $Menu 'Default' $ThemeState.Menus $ThemeState.Renderer
+        Set-ThemeMenu $FilterMenu 'Default' $ThemeState.Menus $ThemeState.Renderer
+    }
+    Set-ThemeControls $Form $Theme $ThemeState.Controls
+    Set-ThemeMenu $Menu $Theme $ThemeState.Menus $ThemeState.Renderer
+    Set-ThemeMenu $FilterMenu $Theme $ThemeState.Menus $ThemeState.Renderer
+    if ($Theme -eq 'Dracula') {
+        $Grid.BackgroundColor = [System.Drawing.Color]::FromArgb(40, 42, 54)
+        $Grid.GridColor = [System.Drawing.Color]::FromArgb(68, 71, 90)
+        $Grid.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(40, 42, 54)
+        $Grid.DefaultCellStyle.ForeColor = [System.Drawing.Color]::FromArgb(248, 248, 242)
+        $Grid.DefaultCellStyle.SelectionBackColor = [System.Drawing.Color]::FromArgb(68, 71, 90)
+        $Grid.DefaultCellStyle.SelectionForeColor = [System.Drawing.Color]::FromArgb(248, 248, 242)
+        $Grid.ColumnHeadersDefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(68, 71, 90)
+        $Grid.ColumnHeadersDefaultCellStyle.ForeColor = [System.Drawing.Color]::FromArgb(248, 248, 242)
+        $Grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = [System.Drawing.Color]::FromArgb(68, 71, 90)
+        $Grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = [System.Drawing.Color]::FromArgb(248, 248, 242)
+    } else {
+        $Grid.BackgroundColor = $ThemeState.GridBackground
+        $Grid.GridColor = $ThemeState.GridLines
+        foreach ($property in @('BackColor', 'ForeColor', 'SelectionBackColor', 'SelectionForeColor')) {
+            $Grid.DefaultCellStyle.$property = $ThemeState.GridStyle.$property
+            $Grid.ColumnHeadersDefaultCellStyle.$property = $ThemeState.HeaderStyle.$property
+        }
+    }
+    $null = @(Update-ColumnFilterIndicators $Grid $ColumnFilters $Theme)
+    $Grid.Invalidate()
 }
 
 # Starts a scan and keeps individual permission failures as explicit partial-result warnings.
@@ -1161,9 +1411,9 @@ namespace WinMenuMaid {
     }
 }
 
-# Defines a grid that intercepts Space before its checkbox keyboard handling.
+# Defines the versioned grid and menu renderer used by the interface.
 function Initialize-MenuGridType {
-    if ('WinMenuMaid.MenuGrid' -as [type]) { return }
+    if ('WinMenuMaid.UIV2.MenuGrid' -as [type]) { return }
     $references = @(
         [System.Windows.Forms.DataGridView].Assembly.Location
         [System.ComponentModel.Component].Assembly.Location
@@ -1171,11 +1421,36 @@ function Initialize-MenuGridType {
     ) | Select-Object -Unique
     Add-Type -ReferencedAssemblies $references -TypeDefinition @'
 using System;
+using System.Drawing;
 using System.Windows.Forms;
-namespace WinMenuMaid {
+// A new namespace avoids stale types when the script is rerun in a PowerShell session.
+namespace WinMenuMaid.UIV2 {
+    public class DraculaColorTable : ProfessionalColorTable {
+        private readonly Color background = Color.FromArgb(40, 42, 54);
+        private readonly Color selection = Color.FromArgb(68, 71, 90);
+        public override Color ToolStripDropDownBackground { get { return background; } }
+        public override Color MenuStripGradientBegin { get { return background; } }
+        public override Color MenuStripGradientEnd { get { return background; } }
+        public override Color ImageMarginGradientBegin { get { return background; } }
+        public override Color ImageMarginGradientMiddle { get { return background; } }
+        public override Color ImageMarginGradientEnd { get { return background; } }
+        public override Color MenuItemSelected { get { return selection; } }
+        public override Color MenuItemSelectedGradientBegin { get { return selection; } }
+        public override Color MenuItemSelectedGradientEnd { get { return selection; } }
+        public override Color MenuItemPressedGradientBegin { get { return selection; } }
+        public override Color MenuItemPressedGradientEnd { get { return selection; } }
+        public override Color MenuItemBorder { get { return Color.FromArgb(189, 147, 249); } }
+    }
     public class MenuGrid : DataGridView {
         public event EventHandler DetailsSpacePressed;
+        public event DataGridViewColumnStateChangedEventHandler ColumnVisibilityChanged;
         private bool detailsSpaceDown;
+        protected override void OnColumnStateChanged(DataGridViewColumnStateChangedEventArgs e) {
+            base.OnColumnStateChanged(e);
+            // Form hiding changes Displayed while the PowerShell pipeline may already be stopped.
+            if ((e.StateChanged & DataGridViewElementStates.Visible) != 0 && ColumnVisibilityChanged != null)
+                ColumnVisibilityChanged(this, e);
+        }
         private bool HandleDetailsSpace(Keys keyData) {
             if (keyData != Keys.Space || !Focused || DetailsSpacePressed == null) return false;
             if (!detailsSpaceDown) {
@@ -1208,7 +1483,7 @@ namespace WinMenuMaid {
 '@
 }
 
-# Runs the interface with deferred rows, saved layout, and guaranteed scan and UI cleanup.
+# Runs the interface with saved appearance, deferred rows, and fonts retained until UI cleanup.
 function Start-WinMenuMaid {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -1222,6 +1497,24 @@ function Start-WinMenuMaid {
     $form.MinimumSize = New-Object System.Drawing.Size(650, 400)
     $form.StartPosition = 'CenterScreen'
     $form.KeyPreview = $true
+    $appPreferencesPath = Join-Path $env:LOCALAPPDATA 'WinMenuMaid\settings.json'
+    try {
+        $appPreferences = Get-AppPreferences $appPreferencesPath
+    } catch {
+        Write-AppError "Could not load application settings: $($_.Exception.Message)"
+        [void][System.Windows.Forms.MessageBox]::Show("Could not load application settings; defaults will be used:`n$($_.Exception.Message)", 'WinMenuMaid')
+        $appPreferences = @{ Theme = 'Default'; Font = 'Default' }
+    }
+    $defaultFont = $form.Font
+    try {
+        $appFont = New-AppFont $appPreferences.Font $defaultFont
+    } catch {
+        Write-AppError "Could not load the saved font: $($_.Exception.Message)"
+        [void][System.Windows.Forms.MessageBox]::Show("Could not load the saved font; a monospace fallback will be used:`n$($_.Exception.Message)", 'WinMenuMaid')
+        $appPreferences.Font = 'Default'
+        $appFont = New-Object System.Drawing.Font([System.Drawing.FontFamily]::GenericMonospace, $defaultFont.Size, $defaultFont.Style, $defaultFont.Unit)
+    }
+    $form.Font = $appFont
     $layoutPath = Join-Path $env:LOCALAPPDATA 'WinMenuMaid\layout.json'
     try {
         $savedLayout = Get-LayoutPreferences $layoutPath
@@ -1232,6 +1525,7 @@ function Start-WinMenuMaid {
                 ([Math]::Max($form.MinimumSize.Height, [Math]::Min($savedLayout.Height, $screen.Height))))
         }
     } catch {
+        Write-AppError "Could not load layout preferences: $($_.Exception.Message)"
         [System.Windows.Forms.MessageBox]::Show("Could not load layout preferences; defaults will be used:`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null
         $savedLayout = @{}
     }
@@ -1240,6 +1534,7 @@ function Start-WinMenuMaid {
     $form.Icon = $appIcon
 
     $menu = New-Object System.Windows.Forms.MenuStrip
+    $menu.Font = $form.Font
     $fileMenu = New-Object System.Windows.Forms.ToolStripMenuItem
     $fileMenu.Text = '&File'
     $exportItem = New-Object System.Windows.Forms.ToolStripMenuItem
@@ -1248,12 +1543,17 @@ function Start-WinMenuMaid {
     $importItem = New-Object System.Windows.Forms.ToolStripMenuItem
     $importItem.Text = 'Import'
     $importItem.Enabled = $false
+    $settingsItem = New-Object System.Windows.Forms.ToolStripMenuItem
+    $settingsItem.Name = 'Settings'
+    $settingsItem.Text = '&Settings'
     $exitItem = New-Object System.Windows.Forms.ToolStripMenuItem
     $exitItem.Text = 'E&xit'
     $exitItem.ShortcutKeyDisplayString = 'Alt+F4'
     $exitItem.Add_Click({ $form.Close() })
     [void]$fileMenu.DropDownItems.Add($exportItem)
     [void]$fileMenu.DropDownItems.Add($importItem)
+    [void]$fileMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+    [void]$fileMenu.DropDownItems.Add($settingsItem)
     [void]$fileMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     [void]$fileMenu.DropDownItems.Add($exitItem)
     [void]$menu.Items.Add($fileMenu)
@@ -1298,6 +1598,7 @@ function Start-WinMenuMaid {
             Restart-ExplorerShell
             Set-FooterText $status 'Explorer restart requested.' $footerBoldFont
         } catch {
+            Write-AppError "Could not restart Explorer: $($_.Exception.Message)"
             [System.Windows.Forms.MessageBox]::Show("Could not restart Explorer:`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null
         }
     })
@@ -1374,8 +1675,9 @@ function Start-WinMenuMaid {
         $search.Width = [Math]::Max(150, ($searchBar.ClientSize.Width - $search.Left - 10))
     })
 
-    $grid = New-Object WinMenuMaid.MenuGrid
+    $grid = New-Object WinMenuMaid.UIV2.MenuGrid
     $grid.Name = 'Entries'
+    $grid.Font = $form.Font
     $grid.Add_DetailsSpacePressed({ $showDetailsItem.PerformClick() })
     $grid.Dock = 'Fill'
     $grid.AllowUserToAddRows = $false
@@ -1465,6 +1767,7 @@ function Start-WinMenuMaid {
     try {
         $preferences = Get-ColumnPreferences $preferencesPath
     } catch {
+        Write-AppError "Could not load column preferences: $($_.Exception.Message)"
         [System.Windows.Forms.MessageBox]::Show("Could not load column preferences; defaults will be used:`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null
         $preferences = @{}
     }
@@ -1494,6 +1797,7 @@ function Start-WinMenuMaid {
             try {
                 Save-ColumnPreferences $preferencesPath $values
             } catch {
+                Write-AppError "Could not save column preferences: $($_.Exception.Message)"
                 [System.Windows.Forms.MessageBox]::Show("The column changed, but preferences could not be saved:`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null
             }
         })
@@ -1537,7 +1841,7 @@ function Start-WinMenuMaid {
     $scheduleColumnSearchLayout = { if (-not $layoutTimer.Enabled) { $layoutTimer.Start() } }
     $grid.Add_ColumnWidthChanged({ & $scheduleColumnSearchLayout })
     $grid.Add_ColumnDisplayIndexChanged({ & $scheduleColumnSearchLayout })
-    $grid.Add_ColumnStateChanged({
+    $grid.Add_ColumnVisibilityChanged({
         param($sender, $eventArgs)
         if (-not $eventArgs.Column.Visible -and $columnSearchBoxes.ContainsKey($eventArgs.Column.Index)) {
             $columnSearchBoxes[$eventArgs.Column.Index].Clear()
@@ -1582,6 +1886,8 @@ function Start-WinMenuMaid {
     $counts.DetectUrls = $false
     $counts.TabStop = $false
     $footerBoldFont = New-Object System.Drawing.Font($grid.Font, [System.Drawing.FontStyle]::Bold)
+    $fontRefs = @{ App = [ref]$appFont; Header = [ref]$headerFont; Footer = [ref]$footerBoldFont; SearchHeight = [ref]$searchHeight }
+    $retiredFonts = New-Object 'System.Collections.Generic.List[System.Drawing.Font]'
     Set-FooterText $counts 'Detected: 0 | Shown: 0 | Filtered out: 0' $footerBoldFont -RightAlign
     [void]$footerLayout.Controls.Add($status, 0, 0)
     [void]$footerLayout.Controls.Add($counts, 1, 0)
@@ -1726,6 +2032,18 @@ function Start-WinMenuMaid {
     $columnSearches = @{}
     $sortState = @{ Column = $null; Descending = $false }
     $filterMenu = New-Object System.Windows.Forms.ContextMenuStrip
+    $gridStyle = @{}
+    $headerStyle = @{}
+    foreach ($property in @('BackColor', 'ForeColor', 'SelectionBackColor', 'SelectionForeColor')) {
+        $gridStyle[$property] = $grid.DefaultCellStyle.$property
+        $headerStyle[$property] = $grid.ColumnHeadersDefaultCellStyle.$property
+    }
+    $themeState = @{
+        Controls = @{}; Menus = @{}; GridBackground = $grid.BackgroundColor; GridLines = $grid.GridColor
+        GridStyle = $gridStyle; HeaderStyle = $headerStyle
+        Renderer = (New-Object System.Windows.Forms.ToolStripProfessionalRenderer((New-Object WinMenuMaid.UIV2.DraculaColorTable)))
+    }
+    Set-WindowTheme $form $grid $menu $filterMenu $appPreferences.Theme $themeState $columnFilters
     $updatePerformanceToolTip = {
         $text = 'Last timings (ms) - scan: {0:N1}; row creation: {1:N1}; filter: {2:N1}' -f `
             $state.ScanElapsedMs, $state.RowRenderElapsedMs, $state.FilterElapsedMs
@@ -1753,7 +2071,7 @@ function Start-WinMenuMaid {
             $state.FilterWork = $null
             Update-CompactColumnWidths $grid
             $countText = "Detected: $($result.Detected) | Shown: $($result.Shown) | Filtered out: $($result.Filtered)"
-            $filterDescriptions = @(Update-ColumnFilterIndicators $grid $columnFilters)
+            $filterDescriptions = @(Update-ColumnFilterIndicators $grid $columnFilters $appPreferences.Theme)
             if ($filterDescriptions.Count -gt 0) {
                 $countText = "Header filters: $($filterDescriptions.Count) | $countText"
             }
@@ -1780,6 +2098,7 @@ function Start-WinMenuMaid {
             }
         } catch {
             $state.LastError = $_.Exception.Message
+            Write-AppError "Could not filter the table: $($state.LastError)"
             $filterWorkTimer.Stop()
             $state.FilterWork = $null
             $state.FinishingLoad = $false
@@ -1883,6 +2202,9 @@ function Start-WinMenuMaid {
                 $state.ScanElapsedMs = $state.ScanWatch.Elapsed.TotalMilliseconds
                 $state.Phase = 'Populating'
                 $state.Warnings = @($result.Warnings)
+                foreach ($warning in $state.Warnings) {
+                    Write-AppError "Registry scan: $($warning.Hive)\$($warning.Path): $($warning.Message)"
+                }
                 $state.Entries = @($result.Entries | Where-Object {
                     -not $_.IsUnidentified -and $_.Publisher -ne 'Microsoft Corporation'
                 })
@@ -1945,6 +2267,7 @@ function Start-WinMenuMaid {
             } catch {
                 $state.LastError += "`nScan cleanup failed: $($_.Exception.Message)"
             }
+            Write-AppError "Could not scan the registry: $($state.LastError)"
             $state.Entries = $null
             $state.PendingEntries = @()
             $state.DeferredNext = 0
@@ -1986,6 +2309,7 @@ function Start-WinMenuMaid {
             $scanTimer.Start()
         } catch {
             $state.LastError = $_.Exception.Message
+            Write-AppError "Could not start registry scan: $($state.LastError)"
             if ($null -ne $state.ScanWatch -and $state.ScanWatch.IsRunning) {
                 $state.ScanWatch.Stop()
                 $state.ScanElapsedMs = $state.ScanWatch.Elapsed.TotalMilliseconds
@@ -2031,6 +2355,7 @@ function Start-WinMenuMaid {
             Start-Process -FilePath $url -ErrorAction Stop | Out-Null
             Set-FooterText $status 'Opened VirusTotal hash lookup; the file contents were not uploaded.' $footerBoldFont
         } catch {
+            Write-AppError "Could not open the VirusTotal lookup: $($_.Exception.Message)"
             [System.Windows.Forms.MessageBox]::Show(
                 $form, "Could not open the VirusTotal lookup:`n$($_.Exception.Message)", 'VirusTotal') | Out-Null
         }
@@ -2046,6 +2371,7 @@ function Start-WinMenuMaid {
             Open-RegistryEditor $path
             Set-FooterText $status 'Registry Editor launch requested.' $footerBoldFont
         } catch {
+            Write-AppError "Could not open Registry Editor: $($_.Exception.Message)"
             [System.Windows.Forms.MessageBox]::Show($form, "Could not open Registry Editor:`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null
         }
     }
@@ -2062,6 +2388,7 @@ function Start-WinMenuMaid {
             Open-MenuFileDirectory $path
             Set-FooterText $status 'File location opened in Windows Explorer.' $footerBoldFont
         } catch {
+            Write-AppError "Could not open the file location: $($_.Exception.Message)"
             [System.Windows.Forms.MessageBox]::Show($form, "Could not open the file location:`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null
         }
     })
@@ -2117,6 +2444,7 @@ function Start-WinMenuMaid {
             Set-FooterText $status "$past $($eligible.Count) selected item(s)." $footerBoldFont
             & $applyFilter
         } catch {
+            Write-AppError "Could not $($verb.ToLowerInvariant()) selected entries: $($_.Exception.Message)"
             [System.Windows.Forms.MessageBox]::Show(
                 $form, "Could not $($verb.ToLowerInvariant()) all selected entries. Some entries may have changed; the list will refresh.`n`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null
             & $load
@@ -2144,7 +2472,7 @@ function Start-WinMenuMaid {
             $eventArgs.X -ge $column.Width - 20
         }
         if ($filterClick) {
-            foreach ($item in @($filterMenu.Items)) { $item.Dispose() }
+            foreach ($item in @($filterMenu.Items)) { $themeState.Menus.Remove($item); $item.Dispose() }
             $filterMenu.Items.Clear()
             $filterMenu.Tag = $eventArgs.ColumnIndex
             $allItem = New-Object System.Windows.Forms.ToolStripMenuItem
@@ -2161,6 +2489,7 @@ function Start-WinMenuMaid {
                 [void]$filterMenu.Items.Add($item)
             }
             $rect = $grid.GetCellDisplayRectangle($eventArgs.ColumnIndex, -1, $true)
+            Set-ThemeMenu $filterMenu $appPreferences.Theme $themeState.Menus $themeState.Renderer
             $filterMenu.Show($grid, (New-Object System.Drawing.Point(($rect.Right - 20), $rect.Bottom)))
         } else {
             Sort-MenuGrid $grid $column $sortState
@@ -2176,6 +2505,7 @@ function Start-WinMenuMaid {
             [System.Windows.Forms.Clipboard]::SetText($text, [System.Windows.Forms.TextDataFormat]::UnicodeText)
             Set-FooterText $status 'Copied cell content to the clipboard.' $footerBoldFont
         } catch {
+            Write-AppError "Could not copy the cell content: $($_.Exception.Message)"
             [System.Windows.Forms.MessageBox]::Show(
                 $form, "Could not copy the cell content to the clipboard:`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null
         }
@@ -2196,7 +2526,11 @@ function Start-WinMenuMaid {
             } else {
                 $eventArgs.Paint($eventArgs.ClipBounds, [System.Windows.Forms.DataGridViewPaintParts]::All)
             }
-            $color = if ($columnFilters.ContainsKey($eventArgs.ColumnIndex)) { [System.Drawing.Color]::RoyalBlue } else { [System.Drawing.SystemColors]::ControlText }
+            $color = if ($appPreferences.Theme -eq 'Dracula') {
+                if ($columnFilters.ContainsKey($eventArgs.ColumnIndex)) { [System.Drawing.Color]::FromArgb(255, 121, 198) }
+                else { [System.Drawing.Color]::FromArgb(248, 248, 242) }
+            } elseif ($columnFilters.ContainsKey($eventArgs.ColumnIndex)) { [System.Drawing.Color]::RoyalBlue }
+            else { [System.Drawing.SystemColors]::ControlText }
             $pen = New-Object System.Drawing.Pen($color, 1.5)
             try {
                 $x = $eventArgs.CellBounds.Right - 13
@@ -2209,7 +2543,8 @@ function Start-WinMenuMaid {
                 $eventArgs.Graphics.DrawLine($pen, $x, ($y + 3), ($x + 3), $y)
             } finally { $pen.Dispose() }
             if ($eventArgs.ColumnIndex -eq 0 -and $sortState.Column -eq $grid.Columns[0]) {
-                $sortPen = New-Object System.Drawing.Pen([System.Drawing.SystemColors]::ControlText, 1.5)
+                $sortColor = if ($appPreferences.Theme -eq 'Dracula') { [System.Drawing.Color]::FromArgb(248, 248, 242) } else { [System.Drawing.SystemColors]::ControlText }
+                $sortPen = New-Object System.Drawing.Pen($sortColor, 1.5)
                 try {
                     $sortX = $eventArgs.CellBounds.Left + 12
                     $tip = if ($sortState.Descending) { $y + 3 } else { $y }
@@ -2272,12 +2607,63 @@ function Start-WinMenuMaid {
             $null = Get-MenuRowSearchText $row -Refresh
             Set-FooterText $status 'Updated. Reopen the context menu to see the change.' $footerBoldFont
         } catch {
+            Write-AppError "Could not update $($entry.Hive)\$($entry.Path): $($_.Exception.Message)"
             $state.Loading = $true
             try { $row.Cells[0].Value = $entry.Enabled } finally { $state.Loading = $false }
             [System.Windows.Forms.MessageBox]::Show("Could not update the entry. Check permissions and refresh the list before trying again.`n`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null
             return
         }
         & $applyFilter
+    })
+    $settingsItem.Add_Click({
+        try {
+            $chosen = Show-AppSettings $form $appPreferences
+            if ($null -eq $chosen) { return }
+            $newFont = New-AppFont $chosen.Font $defaultFont
+            $newHeader = New-Object System.Drawing.Font($newFont, [System.Drawing.FontStyle]::Bold)
+            $newFooter = New-Object System.Drawing.Font($newFont, [System.Drawing.FontStyle]::Bold)
+            try {
+                Save-AppPreferences $appPreferencesPath $chosen
+            } catch {
+                $newFooter.Dispose()
+                $newHeader.Dispose()
+                $newFont.Dispose()
+                throw
+            }
+            $oldFont = $fontRefs.App.Value
+            $oldHeader = $fontRefs.Header.Value
+            $oldFooter = $fontRefs.Footer.Value
+            # WinForms can retain an equal old font instead of accepting its replacement.
+            $retiredFonts.Add($oldFont)
+            $retiredFonts.Add($oldHeader)
+            $retiredFonts.Add($oldFooter)
+            $fontRefs.App.Value = $newFont
+            $fontRefs.Header.Value = $newHeader
+            $fontRefs.Footer.Value = $newFooter
+            $fontRefs.SearchHeight.Value = $newFont.Height + 9
+            $form.Font = $newFont
+            $menu.Font = $newFont
+            $grid.Font = $newFont
+            $grid.ColumnHeadersDefaultCellStyle.Font = $newHeader
+            $grid.ColumnHeadersHeight = $newHeader.Height + $searchHeight + 9
+            foreach ($column in $grid.Columns) {
+                $right = if ($column.Index -eq 0) { 0 } else { 20 }
+                $column.HeaderCell.Style.Padding = New-Object System.Windows.Forms.Padding(0, 0, $right, ($searchHeight + 4))
+            }
+            Set-EnabledColumnWidth $check $newHeader
+            $status.Font = $newFont
+            $counts.Font = $newFont
+            Set-FooterText $status $status.Text $newFooter
+            Set-FooterText $counts $counts.Text $newFooter -RightAlign
+            if (-not $state.Loading) { Update-CompactColumnWidths $grid }
+            & $layoutColumnSearches
+            Set-WindowTheme $form $grid $menu $filterMenu $chosen.Theme $themeState $columnFilters
+            $appPreferences.Theme = $chosen.Theme
+            $appPreferences.Font = $chosen.Font
+        } catch {
+            Write-AppError "Could not apply application settings: $($_.Exception.Message)"
+            [void][System.Windows.Forms.MessageBox]::Show("Could not save or apply settings:`n$($_.Exception.Message)", 'WinMenuMaid')
+        }
     })
     $form.Add_Shown({ & $layoutColumnSearches; & $load; [void]$search.Focus() })
     try {
@@ -2297,6 +2683,7 @@ function Start-WinMenuMaid {
             }
             Save-LayoutPreferences $layoutPath $layout
         } catch {
+            Write-AppError "Could not save layout preferences: $($_.Exception.Message)"
             [System.Windows.Forms.MessageBox]::Show("Could not save layout preferences:`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null
         }
         $state.FilterWork = $null
@@ -2316,6 +2703,8 @@ function Start-WinMenuMaid {
             $form.Dispose()
             $footerBoldFont.Dispose()
             $headerFont.Dispose()
+            $appFont.Dispose()
+            foreach ($font in $retiredFonts) { $font.Dispose() }
             $appIcon.Dispose()
             $appLogo.Dispose()
         }
@@ -2331,10 +2720,16 @@ if ($MyInvocation.InvocationName -ne '.') {
             }
             exit 0
         } catch {
+            Write-AppError "Could not update the machine entry: $($_.Exception.Message)"
             Add-Type -AssemblyName System.Windows.Forms
             [System.Windows.Forms.MessageBox]::Show("Could not update the machine entry:`n$($_.Exception.Message)", 'WinMenuMaid') | Out-Null
             exit 1
         }
     }
-    Start-WinMenuMaid
+    try {
+        Start-WinMenuMaid
+    } catch {
+        Write-AppError "Unexpected application error: $($_.Exception.Message)"
+        throw
+    }
 }

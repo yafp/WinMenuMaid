@@ -1,6 +1,9 @@
+param([string[]]$Scenarios = @('Settings', 'Restore settings', 'Full lifecycle', 'Restore layout', 'Close during scanning', 'Close during population', 'Close during filtering'))
+
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\..\src\WinMenuMaid.ps1"
 Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::ThrowException)
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -9,10 +12,28 @@ public static class WinMenuMaidKeyboardTest {
     public static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
 }
 '@
+if (-not ('WinMenuMaid.MenuGrid' -as [type])) {
+    Add-Type -TypeDefinition 'namespace WinMenuMaid { public class MenuGrid { public int Legacy { get; set; } } }'
+}
+if (-not ('WinMenuMaid.DraculaColorTable' -as [type])) {
+    Add-Type -TypeDefinition 'namespace WinMenuMaid { public class DraculaColorTable { public int Legacy { get; set; } } }'
+}
 
 # Fails the lifecycle scenario with a useful assertion message.
 function Assert-UI($Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
+}
+
+# Forces label painting so invalid drawing resources fail the test immediately.
+function Assert-UILabelRendering {
+    param($Control)
+    if ($Control -is [System.Windows.Forms.Label] -and $Control.Width -gt 0 -and $Control.Height -gt 0) {
+        $bitmap = New-Object System.Drawing.Bitmap($Control.Width, $Control.Height)
+        try {
+            $Control.DrawToBitmap($bitmap, (New-Object System.Drawing.Rectangle(0, 0, $Control.Width, $Control.Height)))
+        } finally { $bitmap.Dispose() }
+    }
+    foreach ($child in $Control.Controls) { Assert-UILabelRendering $child }
 }
 
 $originalScan = ${function:Start-MenuScan}
@@ -25,9 +46,13 @@ $originalRegedit = ${function:Open-RegistryEditor}
 $originalFolder = ${function:Open-MenuFileDirectory}
 $originalLayoutPreferences = ${function:Get-LayoutPreferences}
 $originalSaveLayout = ${function:Save-LayoutPreferences}
+$originalAppPreferences = ${function:Get-AppPreferences}
+$originalSaveAppPreferences = ${function:Save-AppPreferences}
+$originalWriteAppEvent = ${function:Write-AppEvent}
 $originalBulkConfirmation = ${function:Show-MenuBulkConfirmation}
 $originalSetEntry = ${function:Set-MenuEntryEnabled}
 $script:nextLayout = @{}
+$script:nextAppPreferences = @{ Theme = 'Default'; Font = 'Default' }
 $script:uiFixture = @(0..119 | ForEach-Object {
     $publisher = if ($_ -lt 60) { 'Acme' } elseif ($_ -lt 90) { $null } else { 'Microsoft Corporation' }
     [pscustomobject]@{
@@ -45,13 +70,13 @@ function Start-MenuScan {
     param([string]$ScriptPath, [bool]$IsAdmin)
     $worker = [System.Management.Automation.PowerShell]::Create()
     [void]$worker.AddScript({
-        param($Entries)
-        Start-Sleep -Milliseconds 200
+        param($Entries, $Delay)
+        Start-Sleep -Milliseconds $Delay
         [pscustomobject]@{
             Entries = $Entries; Unidentified = 30
             Warnings = @([pscustomobject]@{ Hive = 'CurrentUser'; Path = 'Test\Denied'; Message = 'Synthetic access warning.' })
         }
-    }).AddArgument($script:uiFixture)
+    }).AddArgument($script:uiFixture).AddArgument($(if ($script:uiHarness.Scenario -eq 'Close during scanning') { 1500 } else { 200 }))
     $scan = [pscustomobject]@{
         Worker = $worker; Disposed = $false; EndState = $null; Handle = $worker.BeginInvoke()
     }
@@ -72,6 +97,9 @@ function Start-MenuScan {
 function Get-ColumnPreferences { param([string]$Path) return @{} }
 function Get-LayoutPreferences { param([string]$Path) return $script:nextLayout }
 function Save-LayoutPreferences { param([string]$Path, [hashtable]$Preferences) $script:nextLayout = $Preferences }
+function Get-AppPreferences { param([string]$Path) return $script:nextAppPreferences.Clone() }
+function Save-AppPreferences { param([string]$Path, [hashtable]$Preferences) $script:nextAppPreferences = $Preferences.Clone() }
+function Write-AppEvent { param([string]$Message, [System.Diagnostics.EventLogEntryType]$Type) }
 
 # Supplies dialog choices and records launches without opening external applications.
 function Show-BrokenRecordsPrompt { param($Owner) $script:uiHarness.PromptCalls++; return $script:uiHarness.PromptChoice }
@@ -131,8 +159,9 @@ function Send-TestSpace($Control) {
 }
 
 try {
-    foreach ($scenario in @('Full lifecycle', 'Restore layout', 'Close during population', 'Close during filtering')) {
+    foreach ($scenario in $Scenarios) {
         if ($scenario -ne 'Restore layout') { $script:nextLayout = @{} }
+        if ($scenario -ne 'Restore settings') { $script:nextAppPreferences = @{ Theme = 'Default'; Font = 'Default' } }
         $script:uiHarness = @{
             Scenario = $scenario; Step = 0; Error = $null; Form = $null
             Scans = (New-Object 'System.Collections.Generic.List[object]')
@@ -148,6 +177,17 @@ try {
                 if ($script:uiHarness.Watch.Elapsed.TotalSeconds -gt 60) {
                     $lastPhase = if ($null -ne $script:uiHarness.Form) { $script:uiHarness.Form.Tag.Phase } else { 'No form' }
                     throw "UI lifecycle timed out: $($script:uiHarness.Scenario), step $($script:uiHarness.Step), phase $lastPhase. $($script:uiHarness.Form.Tag.LastError)"
+                }
+                $settingsDialog = [System.Windows.Forms.Application]::OpenForms['SettingsDialog']
+                if ($null -ne $settingsDialog) {
+                    $fontChoices = $settingsDialog.Controls.Find('Font', $true)[0]
+                    $themeChoices = $settingsDialog.Controls.Find('Theme', $true)[0]
+                    Assert-UI (($fontChoices.Items -join '|') -eq 'Default|Segoe UI|Consolas' -and
+                        ($themeChoices.Items -join '|') -eq 'Default|Dracula') 'Settings choices are incorrect.'
+                    $fontChoices.SelectedItem = 'Default'
+                    $themeChoices.SelectedItem = if ($script:uiHarness.Scenario -eq 'Restore settings') { 'Default' } else { 'Dracula' }
+                    $settingsDialog.AcceptButton.PerformClick()
+                    return
                 }
                 $window = [System.Windows.Forms.Application]::OpenForms['WinMenuMaid']
                 if ($null -eq $window) { return }
@@ -177,6 +217,56 @@ try {
                     Assert-UI ($overlay.Visible -and -not $table.Enabled) 'Table became available before loading/filtering completed.'
                     Assert-UI ($overlay.Left -eq 10 -and $overlay.Right -eq $overlay.Parent.ClientSize.Width - 10) 'Loading overlay did not match the table spacing.'
                 }
+                if ($script:uiHarness.Scenario -eq 'Settings') {
+                    if ($uiState.Phase -ne 'Idle') { return }
+                    if ($script:uiHarness.Step -eq 0) {
+                        Assert-UI ($window.Font.FontFamily.Name -eq 'Consolas') 'Startup default font is not monospace.'
+                        $script:defaultWindowColor = $window.BackColor.ToArgb()
+                        $script:defaultGridColor = $table.DefaultCellStyle.BackColor.ToArgb()
+                        $script:defaultSearchForeColor = $globalSearch.ForeColor.ToArgb()
+                        $script:defaultMenuForeColor = $window.MainMenuStrip.Items[0].ForeColor.ToArgb()
+                        $window.MainMenuStrip.Items[0].DropDownItems['Settings'].PerformClick()
+                        Assert-UILabelRendering $window
+                        $window.MainMenuStrip.Items[0].DropDownItems['Settings'].PerformClick()
+                        Assert-UILabelRendering $window
+                        Assert-UI ($window.Font.FontFamily.Name -eq 'Consolas' -and $table.Font.FontFamily.Name -eq 'Consolas' -and
+                            $script:nextAppPreferences.Font -eq 'Default' -and $script:nextAppPreferences.Theme -eq 'Dracula' -and
+                            $window.BackColor.ToArgb() -eq [System.Drawing.Color]::FromArgb(40,42,54).ToArgb() -and
+                            $table.DefaultCellStyle.ForeColor.ToArgb() -eq [System.Drawing.Color]::FromArgb(248,248,242).ToArgb()) 'Appearance settings were not applied and saved.'
+                        $script:uiHarness.SettleWatch = [System.Diagnostics.Stopwatch]::StartNew()
+                        $script:uiHarness.Step = 1
+                        return
+                    }
+                    if ($script:uiHarness.Step -eq 1) {
+                        if ($script:uiHarness.SettleWatch.ElapsedMilliseconds -lt 200) { return }
+                        $box = @($table.Controls | Where-Object { $_ -is [System.Windows.Forms.TextBox] -and $_.Tag -eq 1 })[0]
+                        $rect = $table.GetCellDisplayRectangle(1, -1, $true)
+                        Assert-UI ($table.ColumnHeadersDefaultCellStyle.Font.FontFamily.Name -eq 'Consolas' -and
+                            $box.Left -eq $rect.X + 1 -and $box.Width -eq $rect.Width - 2) "Font change did not update and align the table header: font=$($table.ColumnHeadersDefaultCellStyle.Font.FontFamily.Name), box=$($box.Left):$($box.Width), expected=$($rect.X + 1):$($rect.Width - 2)."
+                        $globalSearch.Text = 'needle'
+                        $script:uiHarness.Step = 2
+                        return
+                    }
+                    $counts = $window.Controls.Find('Counts', $true)[0]
+                    if ($counts.Text -notmatch 'Shown: 1\b') { return }
+                    Assert-UI (@($table.Rows | Where-Object { $_.Visible }).Count -eq 1 -and $table.Rows[0].Visible) 'Filtering failed after switching themes.'
+                    $script:uiHarness.Completed = $true
+                    $window.Close()
+                    return
+                }
+                if ($script:uiHarness.Scenario -eq 'Restore settings') {
+                    if ($uiState.Phase -ne 'Idle') { return }
+                    Assert-UI ($window.Font.FontFamily.Name -eq 'Consolas' -and $table.Font.FontFamily.Name -eq 'Consolas' -and
+                        $window.BackColor.ToArgb() -eq [System.Drawing.Color]::FromArgb(40,42,54).ToArgb()) 'Saved appearance was not restored.'
+                    $window.MainMenuStrip.Items[0].DropDownItems['Settings'].PerformClick()
+                    Assert-UI ($script:nextAppPreferences.Theme -eq 'Default' -and $window.BackColor.ToArgb() -eq $script:defaultWindowColor -and
+                        $table.DefaultCellStyle.BackColor.ToArgb() -eq $script:defaultGridColor -and
+                        $globalSearch.ForeColor.ToArgb() -eq $script:defaultSearchForeColor -and
+                        $window.MainMenuStrip.Items[0].ForeColor.ToArgb() -eq $script:defaultMenuForeColor) 'Default theme colors were not restored.'
+                    $script:uiHarness.Completed = $true
+                    $window.Close()
+                    return
+                }
                 if ($script:uiHarness.Scenario -eq 'Restore layout') {
                     if ($uiState.Phase -ne 'Idle') { return }
                     $saved = $script:nextLayout
@@ -192,7 +282,11 @@ try {
                     return
                 }
                 if ($script:uiHarness.Scenario -ne 'Full lifecycle') {
-                    $target = if ($script:uiHarness.Scenario -eq 'Close during population') { 'Populating' } else { 'Filtering' }
+                    $target = switch ($script:uiHarness.Scenario) {
+                        'Close during scanning' { 'Scanning' }
+                        'Close during population' { 'Populating' }
+                        default { 'Filtering' }
+                    }
                     if ($uiState.Phase -eq $target) {
                         $script:uiHarness.Completed = $true
                         $window.Close()
@@ -204,6 +298,7 @@ try {
                         Assert-UI (-not $showMicrosoft.Checked -and -not $showUnidentified.Checked) 'Startup publisher toggles were checked.'
                         $fileItems = $window.MainMenuStrip.Items[0].DropDownItems
                         Assert-UI ($fileItems[2] -is [System.Windows.Forms.ToolStripSeparator]) 'File menu separator is missing.'
+                        Assert-UI ($null -ne $fileItems['Settings']) 'Settings menu item is missing.'
                         Assert-UI ((@($window.MainMenuStrip.Items | ForEach-Object { $_.Text }) -join '|') -eq '&File|&View|&Actions|&Help') 'Main menu order is incorrect.'
                         $actionOrder = @($actions.DropDownItems | ForEach-Object {
                             if ($_ -is [System.Windows.Forms.ToolStripSeparator]) { '---' } else { $_.Text }
@@ -464,6 +559,9 @@ try {
         Assert-UI $script:uiHarness.Completed "Scenario did not complete: $scenario; step $($script:uiHarness.Step); elapsed $($script:uiHarness.Watch.Elapsed.TotalSeconds); scans $($script:uiHarness.Scans.Count)."
         Assert-UI ($script:uiHarness.Form.IsDisposed -and $script:uiHarness.Form.Tag.Phase -eq 'Closing') 'Form cleanup did not finish.'
         Assert-UI (@($script:uiHarness.Scans | Where-Object { -not $_.Disposed }).Count -eq 0) 'A scan was not disposed.'
+        if ($scenario -eq 'Close during scanning') {
+            Assert-UI ($script:uiHarness.Scans[0].EndState -eq 'Stopped') 'Closing during scanning did not cancel the worker.'
+        }
         if ($scenario -eq 'Full lifecycle') {
             Assert-UI ($script:uiHarness.Scans[$script:uiHarness.Scans.Count - 1].EndState -eq 'Stopped') 'Closing during scanning did not cancel the worker.'
             Assert-UI ($script:nextLayout.Width -eq $script:uiHarness.ExpectedWidth -and
@@ -483,6 +581,9 @@ try {
     Set-Item Function:\Open-MenuFileDirectory $originalFolder
     Set-Item Function:\Get-LayoutPreferences $originalLayoutPreferences
     Set-Item Function:\Save-LayoutPreferences $originalSaveLayout
+    Set-Item Function:\Get-AppPreferences $originalAppPreferences
+    Set-Item Function:\Save-AppPreferences $originalSaveAppPreferences
+    Set-Item Function:\Write-AppEvent $originalWriteAppEvent
     Set-Item Function:\Show-MenuBulkConfirmation $originalBulkConfirmation
     Set-Item Function:\Set-MenuEntryEnabled $originalSetEntry
 }

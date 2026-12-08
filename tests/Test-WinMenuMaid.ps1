@@ -6,6 +6,16 @@ function Assert-True($Condition, $Message) {
     if (-not $Condition) { throw $Message }
 }
 
+Assert-True (Test-GlobalSearch 'VLC' 'VLC') 'Exact global search failed.'
+Assert-True (Test-GlobalSearch 'VLLC' 'VLC') 'Global search did not match characters in order.'
+Assert-True (Test-GlobalSearch 'VLLC' 'V*?C') 'Global search wildcards failed.'
+Assert-True (-not (Test-GlobalSearch 'VC' 'V?C')) 'Question mark did not require a character.'
+Assert-True (-not (Test-GlobalSearch 'CLV' 'VLC')) 'Global search ignored character order.'
+Assert-True (Test-GlobalSearch '[test]' '[test]') 'Global search did not preserve literal brackets.'
+Assert-True (-not (Test-GlobalSearch "VL`nC" 'VLC')) 'Global search matched across separate cells.'
+Assert-True ((Format-AppEventMessage 'Test failure') -eq "Application: WinMenuMaid`r`nVersion: 0.1.1`r`nTest failure") `
+    'Event data did not identify the application and version.'
+
 $verb = [pscustomobject]@{
     Hive = [Microsoft.Win32.RegistryHive]::CurrentUser; Path = 'Software\Classes\Directory\shell\Test'
     Name = 'Test'; Location = 'Directory'; Publisher = 'Acme'; Type = 'Verb'; Enabled = $true
@@ -77,6 +87,47 @@ try {
 
 Add-Type -AssemblyName System.Windows.Forms
 [System.Windows.Forms.Application]::EnableVisualStyles()
+$defaultFont = New-AppFont 'Default' ([System.Windows.Forms.Control]::DefaultFont)
+try {
+    Assert-True ($defaultFont.FontFamily.Name -eq 'Consolas') 'The default font is not monospace.'
+} finally { $defaultFont.Dispose() }
+if (-not ('WinMenuMaid.MenuGrid' -as [type])) {
+    Add-Type -TypeDefinition 'namespace WinMenuMaid { public class MenuGrid { public int Legacy { get; set; } } }'
+}
+if (-not ('WinMenuMaid.DraculaColorTable' -as [type])) {
+    Add-Type -TypeDefinition 'namespace WinMenuMaid { public class DraculaColorTable { public int Legacy { get; set; } } }'
+}
+Initialize-MenuGridType
+Initialize-MenuGridType
+$visibilityForm = New-Object System.Windows.Forms.Form
+$visibilityGrid = New-Object WinMenuMaid.UIV2.MenuGrid
+$visibilityColumn = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+$displayedColumn = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+$script:visibilityChanges = 0
+$script:displayedChanges = 0
+try {
+    [void]$visibilityGrid.Columns.Add($visibilityColumn)
+    [void]$visibilityGrid.Columns.Add($displayedColumn)
+    [void]$visibilityForm.Controls.Add($visibilityGrid)
+    $visibilityGrid.Add_ColumnVisibilityChanged({ $script:visibilityChanges++ })
+    $visibilityGrid.Add_ColumnStateChanged({
+        param($sender, $eventArgs)
+        if (($eventArgs.StateChanged -band [System.Windows.Forms.DataGridViewElementStates]::Displayed) -ne 0) {
+            $script:displayedChanges++
+        }
+    })
+    $visibilityForm.Show()
+    [System.Windows.Forms.Application]::DoEvents()
+    $visibilityColumn.Visible = $false
+    Assert-True ($script:visibilityChanges -eq 1) 'A column visibility change was not forwarded.'
+    $displayedBefore = $script:displayedChanges
+    $visibilityForm.Hide()
+    [System.Windows.Forms.Application]::DoEvents()
+    Assert-True ($script:displayedChanges -gt $displayedBefore) 'The close-path displayed-state change was not exercised.'
+    Assert-True ($script:visibilityChanges -eq 1) 'Hiding the form forwarded a displayed-state change to PowerShell.'
+} finally {
+    $visibilityForm.Dispose()
+}
 $placeholder = New-Object System.Windows.Forms.TextBox
 try {
     Set-ColumnSearchPlaceholder $placeholder 'Registry key'
@@ -246,6 +297,10 @@ try {
         $null = Update-MenuFilter $grid $term
         Assert-True (-not $grid.Rows[0].Visible -and $grid.Rows[1].Visible) "Filter failed for '$term'."
     }
+    $null = Update-MenuFilter $grid 'OPN'
+    Assert-True ($grid.Rows[0].Visible -and -not $grid.Rows[1].Visible) 'Grid global search did not match a subsequence.'
+    $null = Update-MenuFilter $grid 'O?EN'
+    Assert-True ($grid.Rows[0].Visible -and -not $grid.Rows[1].Visible) 'Grid global search did not match a wildcard.'
     $null = Update-MenuFilter $grid 'no match'
     Assert-True (-not $grid.Rows[0].Visible -and -not $grid.Rows[1].Visible) 'Unmatched rows remained visible.'
     $null = Update-MenuFilter $grid ''
@@ -438,6 +493,10 @@ try {
         $descriptions -contains 'Location: (Blank)') 'Active filters, including hidden and blank values, were not described.'
     Assert-True ($indicatorGrid.Columns[1].HeaderCell.Style.BackColor -eq [System.Drawing.Color]::LightSkyBlue -and
         $indicatorGrid.Columns[1].HeaderCell.ToolTipText -match 'Active filter: Current user') 'Active header filter was not highlighted.'
+    $null = @(Update-ColumnFilterIndicators $indicatorGrid @{ 1 = 'Current user' } 'Dracula')
+    Assert-True ($indicatorGrid.Columns[1].HeaderCell.Style.BackColor.ToArgb() -eq [System.Drawing.Color]::FromArgb(98,114,164).ToArgb() -and
+        $indicatorGrid.Columns[0].HeaderCell.Style.BackColor.ToArgb() -eq [System.Drawing.Color]::FromArgb(68,71,90).ToArgb()) `
+        'Dracula filter indicators did not distinguish active headers.'
     $descriptions = @(Update-ColumnFilterIndicators $indicatorGrid @{})
     Assert-True ($descriptions.Count -eq 0 -and
         $indicatorGrid.Columns[1].HeaderCell.Style.BackColor -eq [System.Drawing.SystemColors]::Control -and
@@ -512,6 +571,25 @@ try {
     Write-Host 'Column preference tests passed.'
 } finally {
     Remove-Item -LiteralPath $settingsPath -ErrorAction Stop
+}
+
+$appSettingsPath = [System.IO.Path]::GetTempFileName()
+try {
+    Remove-Item -LiteralPath $appSettingsPath -ErrorAction Stop
+    Assert-True ((Get-AppPreferences $appSettingsPath).Font -eq 'Default') 'Missing application settings did not use defaults.'
+    Save-AppPreferences $appSettingsPath @{ Theme = 'Dracula'; Font = 'Consolas' }
+    $appSettings = Get-AppPreferences $appSettingsPath
+    Assert-True ($appSettings.Theme -eq 'Dracula' -and $appSettings.Font -eq 'Consolas') 'Application settings did not round-trip.'
+    [System.IO.File]::WriteAllText($appSettingsPath, '{"Theme":"Default","Font":"Unknown"}')
+    $rejected = $false
+    try { Get-AppPreferences $appSettingsPath | Out-Null } catch { $rejected = $true }
+    Assert-True $rejected 'Invalid application settings were accepted.'
+    [System.IO.File]::WriteAllText($appSettingsPath, '{"Theme":["Default"],"Font":"Consolas"}')
+    $rejected = $false
+    try { Get-AppPreferences $appSettingsPath | Out-Null } catch { $rejected = $true }
+    Assert-True $rejected 'Non-string application settings were accepted.'
+} finally {
+    Remove-Item -LiteralPath $appSettingsPath -ErrorAction Stop
 }
 
 $layoutSettingsPath = [System.IO.Path]::GetTempFileName()
@@ -711,6 +789,12 @@ try {
 
 $root = Get-RegistryRoot ([Microsoft.Win32.RegistryHive]::CurrentUser)
 $path = 'Software\WinMenuMaid-Test-' + [guid]::NewGuid().ToString()
+$originalWriteAppEvent = ${function:Write-AppEvent}
+$script:recordedEvents = New-Object 'System.Collections.Generic.List[object]'
+function Write-AppEvent {
+    param([string]$Message, [System.Diagnostics.EventLogEntryType]$Type)
+    $script:recordedEvents.Add([pscustomobject]@{ Message = $Message; Type = $Type })
+}
 try {
     $key = $root.CreateSubKey($path)
     $key.SetValue('', '{01234567-89AB-CDEF-0123-456789ABCDEF}', [Microsoft.Win32.RegistryValueKind]::String)
@@ -756,8 +840,18 @@ try {
     $rejected = $false
     try { Set-MenuEntryEnabled $entry $false } catch { $rejected = $true }
     Assert-True $rejected 'A changed command was not rejected.'
+    Assert-True ($script:recordedEvents.Count -eq 4 -and
+        $script:recordedEvents[0].Message -like "Disabled *$path*" -and
+        $script:recordedEvents[1].Message -like "Enabled *$path*" -and
+        $script:recordedEvents[0].Type -eq [System.Diagnostics.EventLogEntryType]::Information) `
+        'Successful changes were not logged exactly once, or rejected changes were logged.'
+    Write-AppError 'Synthetic application failure'
+    Assert-True ($script:recordedEvents.Count -eq 5 -and
+        $script:recordedEvents[4].Type -eq [System.Diagnostics.EventLogEntryType]::Error -and
+        $script:recordedEvents[4].Message -eq 'Synthetic application failure') 'Application error was not logged as an error event.'
     Write-Host 'Registry toggle tests passed.'
 } finally {
+    Set-Item Function:\Write-AppEvent $originalWriteAppEvent
     $root.DeleteSubKeyTree($path, $false)
     $root.Dispose()
 }
