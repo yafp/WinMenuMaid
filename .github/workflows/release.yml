@@ -1,0 +1,192 @@
+name: Build Windows Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Windows packages
+    runs-on: windows-latest
+
+    env:
+      APP_NAME: MyTool
+      MANUFACTURER: Open Source Community
+
+      # Keep this GUID unchanged between releases.
+      UPGRADE_CODE: "A13F8E52-7C49-4B31-9A25-8F14E5C91D62"
+
+    steps:
+      # 1. Checkout the source code
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Install build tools
+      - name: Install PS2EXE
+        shell: pwsh
+        run: |
+          Install-Module ps2exe -Scope CurrentUser -Force
+
+      - name: Install WiX Toolset
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix
+
+      # 3. Determine the release version
+      - name: Prepare version
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          # Convert tags such as v1.2.3 into MSI-compatible versions.
+          $version = $env:RELEASE_TAG -replace '^v', ''
+          $version = ($version -split '-')[0]
+
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Release tag must contain a version such as v1.2.3"
+          }
+
+          "APP_VERSION=$version" >> $env:GITHUB_ENV
+
+      # 4. Build the Windows executable
+      - name: Build EXE
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+
+          $source = "$env:APP_NAME.ps1"
+          $target = "dist/$env:APP_NAME.exe"
+
+          if (-not (Test-Path $source)) {
+            throw "Source script not found: $source"
+          }
+
+          Import-Module ps2exe
+
+          Invoke-ps2exe `
+            -inputFile $source `
+            -outputFile $target `
+            -x64 `
+            -version $env:APP_VERSION `
+            -title $env:APP_NAME `
+            -product $env:APP_NAME `
+            -company $env:MANUFACTURER
+
+          if (-not (Test-Path $target)) {
+            throw "EXE build failed."
+          }
+
+      # 5. Build the portable ZIP
+      - name: Build portable package
+        shell: pwsh
+        run: |
+          $portable = "dist/portable"
+
+          New-Item -ItemType Directory -Path $portable -Force |
+            Out-Null
+
+          Copy-Item "dist/$env:APP_NAME.exe" $portable
+          Copy-Item "$env:APP_NAME.ps1" $portable
+
+          Compress-Archive `
+            -Path "$portable/*" `
+            -DestinationPath "dist/$env:APP_NAME-Portable.zip" `
+            -Force
+
+      # 6. Generate the WiX installer definition
+      - name: Generate MSI definition
+        shell: pwsh
+        run: |
+          # Escape values before inserting them into XML.
+          $name = [System.Security.SecurityElement]::Escape(
+            $env:APP_NAME
+          )
+
+          $manufacturer = [System.Security.SecurityElement]::Escape(
+            $env:MANUFACTURER
+          )
+
+          $version = $env:APP_VERSION
+          $upgradeCode = $env:UPGRADE_CODE
+
+          # Create a minimal per-machine installer.
+          $wxs = @"
+          <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+            <Package
+              Name="$name"
+              Manufacturer="$manufacturer"
+              Version="$version"
+              UpgradeCode="$upgradeCode"
+              Scope="perMachine">
+
+              <MajorUpgrade
+                DowngradeErrorMessage="A newer version is already installed." />
+
+              <MediaTemplate EmbedCab="yes" />
+
+              <StandardDirectory Id="ProgramFiles64Folder">
+                <Directory Id="INSTALLFOLDER" Name="$name">
+                  <Component Id="MainExecutable" Guid="*">
+                    <File
+                      Id="ApplicationExe"
+                      Source="dist/$name.exe"
+                      KeyPath="yes" />
+                  </Component>
+                </Directory>
+              </StandardDirectory>
+
+              <Feature Id="MainFeature" Title="$name" Level="1">
+                <ComponentRef Id="MainExecutable" />
+              </Feature>
+
+            </Package>
+          </Wix>
+          "@
+
+          Set-Content `
+            -Path installer.wxs `
+            -Value $wxs `
+            -Encoding UTF8
+
+      # 7. Build the MSI installer
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          wix build installer.wxs `
+            -arch x64 `
+            -o "dist/$env:APP_NAME.msi"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSI build failed."
+          }
+
+      # 8. Validate release artifacts
+      - name: Validate artifacts
+        shell: pwsh
+        run: |
+          $expected = @(
+            "dist/$env:APP_NAME.exe"
+            "dist/$env:APP_NAME.msi"
+            "dist/$env:APP_NAME-Portable.zip"
+          )
+
+          foreach ($file in $expected) {
+            if (-not (Test-Path $file)) {
+              throw "Missing release artifact: $file"
+            }
+
+            Write-Host "Validated: $file"
+          }
+
+      # 9. Upload all artifacts to the GitHub Release
+      - name: Upload release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload $env:RELEASE_TAG `
+        
